@@ -1,0 +1,15 @@
+# Start order at host boot for /usr/local/sbin/ng-vm start-all-one (ng-one-vms.service). 30 Nov 2026.
+# "start <name> ..."                 start these VMs now
+# "wait <max seconds> <ip:port> ..." wait until every port answers, or the time is up; then go on either way
+# VMs not named here start at the end, in name order. Delete this file to get the old plain name order back.
+#
+# 1. databases first (and the VPN gateway, which depends on nothing)
+start mongo postgres vpn-gw
+wait 180 10.20.40.248:27017 10.20.40.241:5432
+# 2. search, object store, cache
+start elasticsearch minio redis
+wait 120 10.20.40.249:9200 10.20.40.239:9000 10.20.40.246:6379
+# 3. applications, then the edge proxy in front of them
+start app-core app-partner app-3 app-iot
+start edge
+# 4. everything else follows (ops, development, personal VMs)

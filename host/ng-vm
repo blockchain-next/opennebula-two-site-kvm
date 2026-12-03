@@ -1,0 +1,197 @@
+#!/bin/bash
+# ng-vm - address a VM by its estate name, whether plain libvirt or OpenNebula runs it.
+#
+# Why: a VM moved under OpenNebula (27 Nov 2026 onward) is no longer a libvirt domain called
+# "repl-mongo"; libvirt knows it as "one-<id>" and only while it runs. Host scripts that say
+# `virsh start repl-mongo` would silently stop working. They call this instead.
+#
+# A VM is "moved" when /var/lib/one/golden/orig/<name>.json exists (written by one_move.py)
+# and libvirt has no domain of that name. After a rollback the libvirt domain is back and
+# this script uses virsh again, with no change needed anywhere.
+#
+#   ng-vm how <name>        libvirt | one | unknown
+#   ng-vm dom <name>        the name libvirt uses right now (<name> or one-<id>)
+#   ng-vm name <domain>     reverse: one-<id> -> estate name
+#   ng-vm state <name>      running | shut off | other libvirt state
+#   ng-vm start <name>      start it (waits for OpenNebula to be up if needed)
+#   ng-vm shutdown <name>   ask the guest to shut down cleanly (does not wait)
+#   ng-vm list              every VM: name, how, state, libvirt domain
+#   ng-vm running           estate names of all running VMs, one per line
+#   ng-vm stop-all-one      cleanly power off every running OpenNebula VM on this host and wait
+#                           (used by ng-one-vms-stop.service at host shutdown)
+#   ng-vm start-all-one     local mode only: start every moved VM that had libvirt autostart (host boot),
+#                           in the order given in /etc/ng-vm/start-order.conf if that file exists
+#
+# Local mode (29 Nov 2026, Site B host): a KVM host whose OpenNebula front-end is on ANOTHER machine has no
+# `onevm` command and must not depend on the link to the front-end to start or stop its own VMs. There,
+# start = `virsh create` of the last deployment file OpenNebula wrote on this host (it already is the merged,
+# saved definition), stop = `virsh shutdown one-<id>`. OpenNebula notices either within about 3.5 minutes
+# ("VM found again by the drivers"). A VM that was never started through OpenNebula has no deployment file:
+# its first start must come from the front-end.
+set -u
+G=/var/lib/one/golden/orig
+ONE_WAIT=${ONE_WAIT:-300}      # seconds to wait for OpenNebula to answer
+SYNC_WAIT=${SYNC_WAIT:-420}    # seconds to wait for OpenNebula to notice a VM that died with the host
+STOP_WAIT=${STOP_WAIT:-300}    # seconds to wait for clean guest shutdown in stop-all-one
+
+LOCAL=0; [ -x /usr/bin/onevm ] || LOCAL=1     # no OpenNebula CLI here: this host is not the front-end
+depfile() { ls -v /var/lib/one/datastores/"$(fact "$1" sys_ds)"/"$(vmid "$1")"/deployment.[0-9]* 2>/dev/null | grep -v '\.one-generated$' | tail -1; }
+one() { if [ "$(id -un)" = oneadmin ]; then bash -lc "$*" </dev/null; else su - oneadmin -c "$*" </dev/null; fi; }
+is_libvirt() { virsh dominfo "$1" >/dev/null 2>&1; }
+fact() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$G/$1.json" "$2" 2>/dev/null; }
+vmid() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["vm_id"])' "$G/$1.json" 2>/dev/null; }
+how() { if is_libvirt "$1"; then echo libvirt; elif [ -r "$G/$1.json" ] && [ -n "$(vmid "$1")" ]; then echo one; else echo unknown; fi; }
+one_state() { one "onevm show $1 2>/dev/null" | awk '/^STATE/{s=$3} /^LCM_STATE/{l=$3} END{print s" "l}'; }
+wait_one() { local t=0; until one "onevm list >/dev/null 2>&1"; do [ $t -ge "$ONE_WAIT" ] && { echo "OpenNebula not answering after ${ONE_WAIT}s" >&2; return 1; }; sleep 5; t=$((t+5)); done; }
+
+dom() { case $(how "$1") in libvirt) echo "$1";; one) echo "one-$(vmid "$1")";; *) return 1;; esac; }
+state() {
+  case $(how "$1") in
+    libvirt) virsh domstate "$1" 2>/dev/null | head -1;;
+    one) local s; s=$(virsh domstate "one-$(vmid "$1")" 2>/dev/null | head -1); echo "${s:-shut off}";;
+    *) echo unknown; return 1;;
+  esac
+}
+start() {
+  case $(how "$1") in
+    libvirt) virsh start "$1";;
+    one)
+      local id t=0 st; id=$(vmid "$1")
+      [ "$(state "$1")" = running ] && { echo "$1 already running (one-$id)"; return 0; }
+      if [ $LOCAL = 1 ]; then
+        local f; f=$(depfile "$1")
+        [ -n "$f" ] || { echo "$1: no deployment file on this host yet; its first start must come from the OpenNebula front-end" >&2; return 1; }
+        su - oneadmin -c "virsh -c qemu:///system create '$f'" </dev/null >/dev/null && { echo "$1 started locally from $f (one-$id)"; return 0; }
+        return 1
+      fi
+      wait_one || return 1
+      while :; do
+        st=$(one_state "$id")
+        case "$st" in
+          "POWEROFF "*|"UNDEPLOYED "*|"STOPPED "*) one "onevm resume $id" && { echo "$1 resumed through OpenNebula (VM $id)"; return 0; }; return 1;;
+          "HOLD "*) # moved while shut off: first start under OpenNebula
+                    one "onevm deploy $id $(fact "$1" host) $(fact "$1" sys_ds)" && { echo "$1 deployed through OpenNebula for the first time (VM $id)"; return 0; }; return 1;;
+          "ACTIVE RUNNING"|"ACTIVE UNKNOWN")
+            # OpenNebula still believes it runs (host went down hard). Wait for monitoring to mark it off.
+            [ $t -ge "$SYNC_WAIT" ] && { echo "$1: OpenNebula state '$st' did not clear in ${SYNC_WAIT}s" >&2; return 1; };;
+          "ACTIVE "*) ;;   # booting / shutting down: wait
+          *) [ $t -ge 60 ] && { echo "$1: unexpected OpenNebula state '$st'" >&2; return 1; };;
+        esac
+        [ "$(state "$1")" = running ] && { echo "$1 running (one-$id)"; return 0; }
+        sleep 5; t=$((t+5))
+      done;;
+    *) echo "unknown VM $1" >&2; return 1;;
+  esac
+}
+shutdown() {
+  case $(how "$1") in
+    libvirt) virsh shutdown "$1";;
+    one) if [ $LOCAL = 1 ]; then virsh shutdown "one-$(vmid "$1")"; else one "onevm poweroff $(vmid "$1")"; fi;;
+    *) echo "unknown VM $1" >&2; return 1;;
+  esac
+}
+rname() {   # libvirt domain -> estate name
+  case "$1" in
+    one-*) local id=${1#one-} f; for f in "$G"/*.json; do [ -r "$f" ] || continue; [ "$(vmid "$(basename "$f" .json)")" = "$id" ] && { basename "$f" .json; return 0; }; done; echo "$1";;
+    *) echo "$1";;
+  esac
+}
+list() {
+  local d f n
+  for d in $(virsh list --all --name 2>/dev/null); do
+    [[ $d =~ ^one-[0-9]+$ ]] && continue
+    printf '%-34s %-8s %-10s %s\n' "$d" libvirt "$(virsh domstate "$d" | head -1)" "$d"
+  done
+  for f in "$G"/*.json; do
+    [ -r "$f" ] || continue; n=$(basename "$f" .json); [ "$(how "$n")" = one ] || continue
+    printf '%-34s %-8s %-10s %s\n' "$n" one "$(state "$n")" "one-$(vmid "$n")"
+  done
+  # OpenNebula VMs that were never plain libvirt VMs
+  for d in $(virsh list --name 2>/dev/null | grep -E '^one-[0-9]+$'); do
+    n=$(rname "$d"); [ "$n" = "$d" ] && printf '%-34s %-8s %-10s %s\n' "$d" one running "$d"
+  done
+}
+stop_all_one() {
+  local ids id t=0 left
+  [ $LOCAL = 1 ] || wait_one || return 1
+  ids=$(virsh list --name 2>/dev/null | sed -n 's/^one-\([0-9]\+\)$/\1/p')
+  [ -z "$ids" ] && { echo "no OpenNebula VM running"; return 0; }
+  # 28 Nov 2026: during a real host shutdown pam_nologin refuses SSH logins of non-root users, so OpenNebula
+  # (which reaches its host as oneadmin over SSH, even on the same machine) cannot stop anything. The unit is
+  # ordered After=systemd-user-sessions.service so this runs before that happens; if logins are closed anyway,
+  # ask libvirt directly as root. OpenNebula then notices the VM is off by monitoring, as after a power cut.
+  local direct=0; { [ $LOCAL = 1 ] || [ -e /run/nologin ] || [ -e /etc/nologin ]; } && direct=1
+  for id in $ids; do
+    if [ $direct = 1 ]; then virsh shutdown "one-$id" >/dev/null 2>&1 && echo "shutdown asked through libvirt: VM $id ($(rname one-$id))"
+    else one "onevm poweroff $id" >/dev/null 2>&1 && echo "poweroff asked: VM $id ($(rname one-$id))"; fi
+  done
+  while :; do
+    left=$(virsh list --name 2>/dev/null | grep -c '^one-[0-9]\+$')
+    [ "$left" -eq 0 ] && break
+    [ $t -ge "$STOP_WAIT" ] && { echo "$left VM(s) still running after ${STOP_WAIT}s: hard power-off"; for id in $(virsh list --name | sed -n 's/^one-\([0-9]\+\)$/\1/p'); do if [ $direct = 1 ]; then virsh destroy "one-$id" >/dev/null 2>&1; else one "onevm poweroff --hard $id" >/dev/null 2>&1; fi; done; sleep 10; break; }
+    # a guest that is still booting ignores the first request: ask again every 21 s
+    [ $direct = 1 ] && [ $((t % 21)) = 18 ] && for id in $(virsh list --name | sed -n 's/^one-\([0-9]\+\)$/\1/p'); do virsh shutdown "one-$id" >/dev/null 2>&1; done
+    sleep 3; t=$((t+3))
+  done
+  [ $direct = 1 ] && { echo "all OpenNebula VMs stopped through libvirt"; return 0; }
+  # let OpenNebula record POWEROFF before it is stopped itself, so the next boot can resume at once
+  t=0; while [ $t -lt 60 ]; do left=0; for id in $ids; do case "$(one_state "$id")" in "POWEROFF "*) ;; *) left=$((left+1));; esac; done; [ $left -eq 0 ] && break; sleep 3; t=$((t+3)); done
+  echo "all OpenNebula VMs stopped (${left} not yet recorded as POWEROFF)"
+}
+ORDER=${NG_ORDER:-/etc/ng-vm/start-order.conf}
+wait_ports() {   # wait_ports <max seconds> ip:port ...   Never fails: a late service must not block the rest of the boot.
+  local max=${1:-0} p left end; shift || true
+  case "$max" in ''|*[!0-9]*) echo "wait: '$max' is not a number of seconds, line ignored"; return 0;; esac
+  [ "$max" -gt 300 ] && max=300
+  end=$((SECONDS+max)); local t0=$SECONDS
+  while :; do
+    left=""; for p in "$@"; do timeout 2 bash -c "</dev/tcp/${p%:*}/${p##*:}" 2>/dev/null || left="$left $p"; done
+    [ -z "$left" ] && { echo "ready after $((SECONDS-t0))s: $*"; return 0; }
+    [ $SECONDS -ge $end ] && { echo "NOT ready after ${max}s:$left - going on anyway"; return 0; }
+    sleep 3
+  done
+}
+start_one() {   # one VM at host boot; honours the autostart flag saved when the VM was moved
+  [ "$(how "$1")" = one ] || { echo "$1: not an OpenNebula-run VM on this host, skipped"; return 0; }
+  [ "$(fact "$1" autostart)" = True ] || [ "${ALL:-0}" = 1 ] || { echo "$1: no autostart, left as it is"; return 0; }
+  start "$1"
+}
+start_all_one() {
+  [ $LOCAL = 1 ] || { echo "start-all-one is for hosts without a local front-end; here the start-order script does this" >&2; return 2; }
+  # 30 Nov 2026: optional start order in $ORDER. Lines: "start <name> ..." starts those VMs now;
+  # "wait <max seconds> <ip:port> ..." waits until every port answers or the time is up, then goes on either way.
+  # VMs not named in the file start at the end, in name order. No file: all VMs in name order, as before.
+  local f n rc=0 seen=" " kw rest
+  if [ -r "$ORDER" ]; then
+    echo "start order from $ORDER"
+    while read -r kw rest <&3; do
+      case "$kw" in
+        ''|'#'*) ;;
+        start) for n in $rest; do case "$seen" in *" $n "*) continue;; esac; seen="$seen$n "; start_one "$n" || rc=1; done;;
+        wait) wait_ports $rest;;
+        *) echo "$ORDER: line ignored: $kw $rest";;
+      esac
+    done 3< "$ORDER"
+  fi
+  for f in "$G"/*.json; do
+    [ -r "$f" ] || continue; n=$(basename "$f" .json); case "$seen" in *" $n "*) continue;; esac
+    [ "$(how "$n")" = one ] || continue
+    start_one "$n" || rc=1
+  done
+  return $rc
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  how) how "${1:?name}";;
+  dom) dom "${1:?name}";;
+  name) rname "${1:?domain}";;
+  state) state "${1:?name}";;
+  start) start "${1:?name}";;
+  shutdown) shutdown "${1:?name}";;
+  list) list;;
+  running) list | awk '$3=="running"{print $1}';;
+  stop-all-one) stop_all_one;;
+  start-all-one) start_all_one;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \?//'; exit 2;;
+esac

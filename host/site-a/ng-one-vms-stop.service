@@ -1,0 +1,19 @@
+[Unit]
+Description=Cleanly power off OpenNebula-run VMs before the host goes down (27 Nov 2026)
+Documentation=file:/usr/local/sbin/ng-vm
+# Stop order is the reverse of start order: because this unit starts AFTER these, it is stopped BEFORE them,
+# while OpenNebula, its database, sshd and libvirt are all still up.
+# 28 Nov 2026: systemd-user-sessions.service creates /run/nologin when it stops; from then on oneadmin cannot
+# SSH in and OpenNebula cannot stop a VM. Ordered after it, this unit is stopped BEFORE logins are closed.
+After=systemd-user-sessions.service
+After=opennebula.service opennebula-ssh-agent.service mariadb.service sshd.service virtqemud.service virtnetworkd.service libvirt-guests.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/ng-vm stop-all-one
+TimeoutStopSec=600
+
+[Install]
+WantedBy=multi-user.target

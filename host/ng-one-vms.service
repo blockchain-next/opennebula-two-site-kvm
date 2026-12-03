@@ -1,0 +1,21 @@
+[Unit]
+Description=Start OpenNebula-run VMs at host boot and power them off cleanly before the host goes down (Site B host, 29 Nov 2026)
+Documentation=file:/usr/local/sbin/ng-vm
+# This host's OpenNebula front-end is on another machine (site-a). Starting and stopping the VMs here must not
+# depend on the link, so both are done locally through libvirt; OpenNebula follows by monitoring.
+# Stop order is the reverse of start order: started AFTER these, so stopped BEFORE them.
+After=systemd-user-sessions.service
+After=virtqemud.service virtnetworkd.service virtstoraged.service libvirt-guests.service network-online.target sshd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "-": a VM that fails to start must not leave this unit failed, or its stop action would not run at shutdown
+ExecStart=-/usr/local/sbin/ng-vm start-all-one
+ExecStop=/usr/local/sbin/ng-vm stop-all-one
+TimeoutStartSec=900
+TimeoutStopSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Check site-a's public address every minute
+[Timer]
+OnBootSec=45
+OnUnitActiveSec=60
+AccuracySec=1
+[Install]
+WantedBy=timers.target

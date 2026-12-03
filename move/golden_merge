@@ -1,0 +1,143 @@
+#!/usr/bin/python3
+"""
+golden_merge - keep a moved VM's hardware exactly as it was under plain libvirt.
+
+Called by the KVM deploy script just before `virsh create`:
+    golden_merge <deployment-file>
+
+If /var/lib/one/golden/<domain-uuid>.xml exists on this host, the deployment file
+OpenNebula generated is replaced by that saved ("golden") libvirt XML, with only
+these parts taken from OpenNebula:
+  - domain name (one-<id>), title and the OpenNebula metadata block
+  - graphics (VNC port / listen / password), so the Sunstone console works
+  - for each NIC with the same MAC: bridge source and tap name
+  - for each disk with the same target (vda, ...): the source path
+Everything else (PCI addresses, firmware, NVRAM, TPM, pinning, shared folders,
+macvtap NICs, video, RNG, clock, CPU model, memory, vCPUs) comes from the golden XML.
+
+No golden file: the deployment file is left untouched (plain OpenNebula VM).
+Any error: exit 1, so the VM fails to boot instead of booting with wrong hardware.
+"""
+import os
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+
+GOLDEN_DIR = '/var/lib/one/golden'
+NS = {
+    'one': 'http://opennebula.org/xmlns/libvirt/1.0',
+    'qemu': 'http://libvirt.org/schemas/domain/qemu/1.0',
+    'libosinfo': 'http://libosinfo.org/xmlns/libvirt/domain/1.0',
+}
+for prefix, uri in NS.items():
+    ET.register_namespace(prefix, uri)
+
+
+def replace_child(parent, old, new):
+    idx = list(parent).index(old)
+    parent.remove(old)
+    parent.insert(idx, new)
+
+
+def main():
+    dep = sys.argv[1]
+    one = ET.parse(dep).getroot()
+    uuid = (one.findtext('uuid') or '').strip().lower()
+    golden_path = os.path.join(GOLDEN_DIR, uuid + '.xml')
+    if not uuid or not os.path.isfile(golden_path):
+        return 0
+
+    gold = ET.parse(golden_path).getroot()
+    if (gold.findtext('uuid') or '').strip().lower() != uuid:
+        raise RuntimeError('golden file %s has a different uuid' % golden_path)
+
+    # identity
+    gold.find('name').text = one.findtext('name')
+    for tag in ('title',):
+        src = one.find(tag)
+        dst = gold.find(tag)
+        if dst is not None:
+            gold.remove(dst)
+        if src is not None:
+            gold.insert(1, src)
+
+    # metadata: OpenNebula's block replaces any earlier OpenNebula block, others stay
+    one_md = one.find('metadata')
+    if one_md is not None:
+        gold_md = gold.find('metadata')
+        if gold_md is None:
+            gold_md = ET.SubElement(gold, 'metadata')
+        for child in list(gold_md):
+            if child.tag.startswith('{%s}' % NS['one']):
+                gold_md.remove(child)
+        for child in one_md:
+            gold_md.append(child)
+
+    # run as the host default user: drop any per-VM DAC label
+    for sec in gold.findall('seclabel'):
+        if sec.get('model') == 'dac':
+            gold.remove(sec)
+
+    gdev = gold.find('devices')
+    one_devs = [d for devs in one.findall('devices') for d in devs]
+
+    # graphics from OpenNebula
+    one_gfx = [d for d in one_devs if d.tag == 'graphics']
+    if one_gfx:
+        old = gdev.findall('graphics')
+        if old:
+            replace_child(gdev, old[0], one_gfx[0])
+            for extra in old[1:]:
+                gdev.remove(extra)
+        else:
+            gdev.append(one_gfx[0])
+
+    # NICs matched by MAC
+    gold_nics = {}
+    for nic in gdev.findall('interface'):
+        mac = nic.find('mac')
+        if mac is not None:
+            gold_nics[mac.get('address', '').lower()] = nic
+    for nic in [d for d in one_devs if d.tag == 'interface']:
+        mac = nic.find('mac').get('address', '').lower()
+        if mac not in gold_nics:
+            raise RuntimeError('NIC %s is in OpenNebula but not in the golden XML' % mac)
+        g = gold_nics[mac]
+        g.set('type', nic.get('type'))
+        for tag in ('source', 'target', 'virtualport'):
+            old = g.find(tag)
+            if old is not None:
+                g.remove(old)
+            new = nic.find(tag)
+            if new is not None:
+                g.append(new)
+
+    # disks matched by target device
+    gold_disks = {}
+    for disk in gdev.findall('disk'):
+        tgt = disk.find('target')
+        if tgt is not None:
+            gold_disks[tgt.get('dev')] = disk
+    for disk in [d for d in one_devs if d.tag == 'disk']:
+        dev = disk.find('target').get('dev')
+        if dev not in gold_disks:
+            raise RuntimeError('disk %s is in OpenNebula but not in the golden XML' % dev)
+        g = gold_disks[dev]
+        new_src = disk.find('source')
+        old_src = g.find('source')
+        if new_src is not None and old_src is not None:
+            # keep libvirt-only children of <source> out; path only
+            replace_child(g, old_src, new_src)
+
+    shutil.copy2(dep, dep + '.one-generated')
+    ET.ElementTree(gold).write(dep, encoding='unicode')
+    sys.stderr.write('golden_merge: used %s\n' % golden_path)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:  # fail closed
+        sys.stderr.write('golden_merge: ERROR %s\n' % exc)
+        sys.exit(1)

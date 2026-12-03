@@ -1,0 +1,6 @@
+[Unit]
+Description=Keep site-a's public address in the Cloudflare allow-list for sunstone.example.com (29 Nov 2026)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sunstone-allowlist.py run

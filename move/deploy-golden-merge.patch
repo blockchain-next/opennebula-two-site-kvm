@@ -1,0 +1,15 @@
+--- a/vmm/kvm/deploy
++++ b/vmm/kvm/deploy
+@@ -65,6 +65,12 @@
+ #-------------------------------------------------------------------------------
+ # Create non-volatile memory to store firmware variables and convert if needed
+ #-------------------------------------------------------------------------------
++# >>> local change: boot moved VMs from their saved libvirt XML (see golden_merge)
++if [ -x "$(dirname $0)/golden_merge" ]; then
++    "$(dirname $0)/golden_merge" "$DEP_FILE" || { error_message "golden_merge failed for $DEP_FILE"; exit -1; }
++fi
++# <<< local change
++
+ nvram="$(xmllint --xpath '/domain/os/nvram/text()' $DEP_FILE 2>/dev/null)"
+ nvram_fmt="$(xmllint --xpath 'string(/domain/os/nvram/@format)' "$DEP_FILE" 2>/dev/null)"
+ if [ -n "${nvram}" ]; then
